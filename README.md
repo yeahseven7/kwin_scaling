@@ -1,1 +1,36 @@
-# kwin_scaling
+# KDE Scaling
+
+KDE Scaling is an investigation and engineering project focused on improving text and UI clarity at fractional display scales, especially 75%, while preserving usable screen area.
+
+The objective is not simply to apply a sharpening filter. The project will identify where softness or pixelation enters the rendering pipeline and prioritize correct rendering before considering post-processing.
+
+## Problem statement
+
+At fractional scale factors, the final image can be affected by several independent stages: toolkit layout and rasterization, client buffer scale and viewport handling, compositor transforms, output scaling, and application-specific rendering. A global sharpening pass cannot recover detail that was never rendered.
+
+## Investigation priorities
+
+- Establish repeatable visual tests at 75%, 80%, and 90%, with 100% as a reference.
+- Separate text rendering issues from general UI/image resampling.
+- Compare native Wayland clients, Qt applications, and XWayland applications.
+- Trace fractional-scale protocol negotiation and buffer sizing.
+- Determine whether artifacts originate in the application/toolkit, KWin, or output path.
+- Evaluate any filtering or sharpening only as an optional final-stage experiment, with clear limits and a way to disable it.
+
+## Technical direction
+
+Start with measurement and source-level investigation of the actual Fedora KDE/KWin stack. Examine the relevant Wayland fractional-scale and viewport behavior, Qt's device-pixel-ratio handling, and KWin's output/compositing path. Do not assume that a compositor-side patch is the correct fix.
+
+## Initial milestones
+
+1. **Baseline capture** — record exact hardware, display mode, Plasma/KWin/Qt versions, scale settings, and representative screenshots.
+2. **Reproduction matrix** — compare 75%, 80%, 90%, and 100% across selected Qt, native Wayland, and XWayland applications.
+3. **Pipeline audit** — trace scale negotiation, buffer dimensions, transforms, and filtering in the relevant source.
+4. **Root-cause report** — document which layer causes each reproducible artifact before changing code.
+5. **Prototype and validation** — implement the narrowest justified fix and compare it objectively against the baseline.
+
+## Non-goals
+
+- Do not trade legibility for smaller UI.
+- Do not claim sharpening restores detail lost during scaling.
+- Do not bundle this work into MorphGlass; the repositories and release paths remain independent.
