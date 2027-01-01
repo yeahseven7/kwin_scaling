@@ -6,7 +6,32 @@
 #include <QImage>
 #include <QFont>
 #include <QFontMetrics>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <cstdio>
+
+static void emitProbeJson(const QWidget &w, const QSize &grab)
+{
+    QScreen *s = QGuiApplication::primaryScreen();
+    QJsonObject o;
+    o["qt_version"] = QString::fromLatin1(qVersion());
+    o["platform"] = QGuiApplication::platformName();
+    if (s) {
+        o["screen"] = s->name();
+        o["screen_geometry"] = QStringLiteral("%1x%2").arg(s->geometry().width()).arg(s->geometry().height());
+        o["screen_dpr"] = s->devicePixelRatio();
+        o["logical_dpi"] = s->logicalDotsPerInch();
+        o["physical_dpi"] = s->physicalDotsPerInch();
+    }
+    o["window_logical"] = QStringLiteral("%1x%2").arg(w.width()).arg(w.height());
+    o["window_dpr"] = w.devicePixelRatio();
+    if (!grab.isEmpty()) {
+        o["grab"] = QStringLiteral("%1x%2").arg(grab.width()).arg(grab.height());
+    }
+    const QByteArray line = QJsonDocument(o).toJson(QJsonDocument::Compact);
+    std::printf("QTPROBE_JSON %s\n", line.constData());
+    std::fflush(stdout);
+}
 
 class Probe : public QWidget {
 public:
@@ -21,6 +46,7 @@ public:
                 img.setDevicePixelRatio(1.0);
                 img.save(m_prefix + "-grab.png");
                 qInfo("grab size=%dx%d dpr=%f", img.width(), img.height(), devicePixelRatio());
+                emitProbeJson(*this, img.size());
                 close();
             });
         }
@@ -69,6 +95,7 @@ int main(int argc, char **argv) {
     Probe w(prefix, secs);
     w.show();
     qInfo("window logical=%dx%d", w.width(), w.height());
+    emitProbeJson(w, QSize());
     if (secs == 0) return 0;
     return app.exec();
 }

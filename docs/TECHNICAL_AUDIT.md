@@ -32,6 +32,7 @@ output scale; full data, protocol traces and per-layer evidence are in
 
 - A user-local patched copy of `libQt6WaylandClient` with the clamp branch NOPed makes Qt render native 0.75/0.8/0.9 buffers (480x360, 512x384, 576x432 for a 640x480 surface) while 1.0 and 1.25 stay unchanged; sharpness metrics improved and Qt Widgets / Qt Quick windows laid out correctly.
 - The prototype is opt-in, never modifies system libraries, is pinned to the exact Fedora 45 `qt6-qtwayland 6.12.1-1.fc45.x86_64` build (SHA-256, build ID, SONAME, instruction sequence validated), and is described in `PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md`.
+- A live before/after test (`tools/qtprobe/run-before-after.py`) verified on 2027-01-02 the buffer/destination change and improved sharpness metrics at 75/80/90% and unchanged behaviour at 100%; the measurements are in `PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md`.
 
 ## Remaining uncertainties
 

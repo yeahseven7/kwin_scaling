@@ -40,6 +40,39 @@ The Qt grab is `probe-grab.png` (640x480 in the unpatched case, 480x360 with
 the patched library); `./native075 native.png` produces the 0.75-raster
 reference.
 
+## Probe output
+
+On stdout the probe prints a single `QTPROBE_JSON {...}` line at startup and
+again when the grab is saved:
+
+- `qt_version`, `platform` (e.g. `wayland`), `screen`, `screen_geometry`
+  (logical), `screen_dpr`, `logical_dpi`, `physical_dpi`
+- `window_logical` (logical window size), `window_dpr` (devicePixelRatio Qt
+  reports for the window)
+- `grab` (backing-store image size in device pixels)
+
+The fractional scale itself (`wp_fractional_scale_v1.preferred_scale`) and the
+buffer/destination sizes come from the `WAYLAND_DEBUG=1` trace.
+
+## Before/after runtime test
+
+`run-before-after.py` automates the whole comparison on the live KWin session:
+for each requested scale it runs the probe once with the system library and
+once with the user-local patched copy (`LD_LIBRARY_PATH` only), captures the
+Wayland trace, Spectrum screenshot crop and metrics, then restores the
+original scale. It refuses to run unless the patcher reports the installed
+library as a supported build and the user-local patched copy as `current`.
+
+```bash
+# requires the patched copy from tools/patch-qt-wayland-fractional-scale.py
+python3 run-before-after.py --scales 0.75,0.80,0.90,1.00 \
+    --json-out results.json
+```
+
+It needs `kscreen-doctor`, `spectacle`, `g++`, `pkg-config`, the Qt6 dev
+packages, Pillow and numpy. The measured results are recorded in
+`docs/PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md`.
+
 ## Sharpness analysis
 
 `analyze-sharpness.py` reproduces the metrics from `docs/ROOT_CAUSE_REPORT.md`.

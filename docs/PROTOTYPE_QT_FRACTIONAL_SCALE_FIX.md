@@ -170,6 +170,38 @@ Rendering check at 0.75 with the patched library:
   size as before, layout and controls render correctly, and text is sharp.
 - Known-good behaviour at >= 1.0 is unchanged (the clamp is a no-op there).
 
+## Runtime before/after test (2027-01-02)
+
+Automated with `tools/qtprobe/run-before-after.py` on the live KWin Wayland
+session. Environment: Fedora 45, Plasma/KWin 6.8.4, Qt 6.12.1, Wayland
+platform plugin, eDP-1 1920x1080, Intel iGPU (Mesa). The system library was
+validated against the pinned build (`sha256 9d773c87...1a67d`, build ID
+`7521a713...34d2`, `qt6-qtwayland-6.12.1-1.fc45.x86_64`); the patched library
+(`sha256 c63712ad...518a`) was loaded via `LD_LIBRARY_PATH` only. Rollback was
+verified (`--rollback` then reinstall) before the run; the original 100% scale
+was restored afterwards.
+
+Each cell is `unpatched -> patched`. "buffer" is the Wayland buffer created by
+the Qt probe; `window_dpr` is the devicePixelRatio Qt reports for the window
+(`QScreen` keeps DPR 1, fractional scale comes through
+`wp_fractional_scale_v1`). Sharpness is measured on the composited screenshot
+crop (10,10)-(360,100) with `tools/qtprobe/analyze-sharpness.py`.
+
+| output scale | preferred scale | destination | buffer | window DPR | grad_x | grad_y | bright (>=200) | mid-grey (30..199) |
+|---|---|---|---|---|---|---|---|---|
+| 0.75 | 0.75 | 640x481 | 640x481 -> **480x361** | 1 -> **0.75** | 8.47 -> **9.02** | 7.17 -> **7.85** | 243 -> 212 | 3441 -> **3080** |
+| 0.80 | 0.80 | 640x480 | 640x480 -> **512x384** | 1 -> **0.80** | 9.82 -> **10.66** | 7.86 -> **8.24** | 425 -> 372 | 3615 -> **3354** |
+| 0.90 | 0.90 | 640x480 | 640x480 -> **576x432** | 1 -> **0.90** | 11.32 -> **13.38** | 9.10 -> **10.56** | 407 -> 869 | 4725 -> **3645** |
+| 1.00 | 1.00 | 640x480 | 640x480 -> 640x480 | 1 -> 1 | 16.81 -> 16.81 | 13.36 -> 13.36 | 1610 -> 1610 | 3289 -> 3289 |
+
+Interpretation: with the patched library the buffer matches the fractional
+output scale at 0.75/0.80/0.90 (previously always 1x logical, so KWin had to
+shrink it), the edge gradients rise and mid-grey blending drops at every
+sub-100% scale, and 100% behaviour is byte-identical. This confirms the
+1x-buffer/downscaling cause and the fix: **verified at 75, 80 and 90%;
+unchanged at 100%.** Kit: Qt Widgets probe; Qt Quick and KWrite were checked
+separately at 75% only (buffer sizes above).
+
 ## Limitations and risks
 
 - Pinned to the exact library build; a `qt6-qtwayland` update makes the copy

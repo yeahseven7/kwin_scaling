@@ -60,7 +60,10 @@ resize of Qt's 640x481 `QWidget::grab()` with mean absolute difference 0.5/255.
 `tools/qtprobe` draws a fixed text block and hairlines into a 640x480 logical
 window. Text-region statistics (luminance, crop 10..360 x 10..100; a faint-text
 metric where higher edge gradient and fewer mid-grey pixels mean crisper text),
-reproduced by `tools/qtprobe/analyze-sharpness.py` (see its README):
+reproduced by `tools/qtprobe/analyze-sharpness.py` (see its README). The live
+before/after comparison at 75/80/90/100% is automated by
+`tools/qtprobe/run-before-after.py`; the runtime results are recorded in
+`PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md`.
 
 | render path | mean abs gradient x | mean abs gradient y | fully bright pixels (>=200) | mid-grey (30..199) |
 |---|---|---|---|---|
