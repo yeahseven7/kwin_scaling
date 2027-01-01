@@ -42,6 +42,8 @@ def make_build(meta: dict, **overrides) -> object:
         function_size=meta["function_size"],
         clamp_offset=meta["clamp_offset"],
         patch_offset=meta["patch_offset"],
+        library_filename="libQt6WaylandClient.so.6.12.1",
+        patched_sha256=meta["patched_sha256"],
     )
     fields.update(overrides)
     return patcher.SupportedBuild(**fields)
@@ -275,9 +277,11 @@ class InstallTests(unittest.TestCase):
 
     def test_rollback_cleans_legacy_directory_without_manifest(self):
         self.dest.mkdir()
-        (self.dest / "libQt6WaylandClient.so.6.12.1").write_bytes(b"legacy")
+        plan = patcher.validate_binary(self.data, "fixture", supported=(self.build,))
+        patched = patcher.build_patched_bytes(self.data, plan)
+        (self.dest / "libQt6WaylandClient.so.6.12.1").write_bytes(patched)
         (self.dest / "libQt6WaylandClient.so.6").symlink_to("libQt6WaylandClient.so.6.12.1")
-        removed = patcher.rollback(self.dest)
+        removed = patcher.rollback(self.dest, supported=(self.build,))
         self.assertIn("libQt6WaylandClient.so.6.12.1", removed)
         self.assertFalse(self.dest.exists())
 
@@ -285,6 +289,385 @@ class InstallTests(unittest.TestCase):
         self.install()
         self.assertEqual(patcher.main(["--dest", str(self.dest), "--rollback"]), 0)
         self.assertFalse(self.dest.exists())
+
+
+class RollbackSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.src_dir = self.root / "src"
+        self.src_dir.mkdir()
+        self.src = self.src_dir / "libQt6WaylandClient.so.6.12.1"
+        self.data, self.meta = elf_fixture.build_fixture()
+        self.src.write_bytes(self.data)
+        self.build = make_build(self.meta)
+        self.dest = self.root / "dest"
+        self.patched = self.patched_bytes()
+
+    def patched_bytes(self) -> bytes:
+        plan = patcher.validate_binary(self.data, "fixture", supported=(self.build,))
+        return patcher.build_patched_bytes(self.data, plan)
+
+    def install(self) -> None:
+        code = patcher.install(self.src, self.dest, supported=(self.build,),
+                               rpm_lookup=lambda _n: None, out=lambda _s: None)
+        self.assertEqual(code, 0)
+
+    def manifest(self, **overrides) -> dict:
+        m = {
+            "schema": 1,
+            "tool": "test",
+            "build": self.build.name,
+            "source": str(self.src),
+            "source_sha256": self.meta["sha256"],
+            "source_build_id": self.meta["build_id"],
+            "patched_file": self.src.name,
+            "patched_sha256": self.meta["patched_sha256"],
+            "patched_at": "2027-01-01T00:00:00+00:00",
+        }
+        m.update(overrides)
+        return m
+
+    def write_manifest(self, m: dict) -> None:
+        (self.dest / "manifest.json").write_text(json.dumps(m))
+
+    def test_rollback_refuses_system_destination(self):
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(pathlib.Path("/usr/lib"))
+
+    def test_rollback_rejects_path_traversal(self):
+        self.install()
+        outside = self.root / "outside.txt"
+        outside.write_text("keep me")
+        self.write_manifest(self.manifest(patched_file="../outside.txt"))
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue(outside.exists())
+        self.assertTrue((self.dest / self.src.name).exists())
+
+    def test_rollback_rejects_absolute_path(self):
+        self.install()
+        outside = self.root / "outside-abs.bin"
+        outside.write_bytes(self.patched)
+        self.write_manifest(self.manifest(patched_file=str(outside)))
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue(outside.exists())
+        self.assertTrue((self.dest / self.src.name).exists())
+
+    def test_rollback_rejects_nested_path(self):
+        self.install()
+        sub = self.dest / "sub"
+        sub.mkdir()
+        (sub / self.src.name).write_bytes(self.patched)
+        self.write_manifest(self.manifest(patched_file=f"sub/{self.src.name}"))
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue((sub / self.src.name).exists())
+
+    def test_rollback_rejects_unexpected_filename(self):
+        self.install()
+        (self.dest / "evil.so").write_bytes(self.patched)
+        self.write_manifest(self.manifest(patched_file="evil.so"))
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue((self.dest / "evil.so").exists())
+        self.assertTrue((self.dest / self.src.name).exists())
+
+    def test_rollback_refuses_symlinked_patched_library(self):
+        self.install()
+        outside = self.root / "outside-lib"
+        outside.write_bytes(self.patched)  # same bytes/hash, but a symlink
+        target = self.dest / self.src.name
+        target.unlink()
+        target.symlink_to(outside)
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue(outside.exists())
+        self.assertTrue(target.is_symlink())
+
+    def test_rollback_refuses_unexpected_symlink_target(self):
+        self.install()
+        link = self.dest / "libQt6WaylandClient.so.6"
+        link.unlink()
+        link.symlink_to("/etc/hostname")
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue((self.dest / self.src.name).exists())
+
+    def test_rollback_preserves_unrelated_files(self):
+        self.install()
+        (self.dest / "notes.txt").write_text("unrelated")
+        removed = patcher.rollback(self.dest, supported=(self.build,))
+        self.assertIn("manifest.json", removed)
+        self.assertTrue((self.dest / "notes.txt").exists())
+        self.assertFalse((self.dest / self.src.name).exists())
+        self.assertFalse((self.dest / "libQt6WaylandClient.so.6").exists())
+
+    def test_rollback_legacy_preserves_unrelated_files(self):
+        self.dest.mkdir()
+        (self.dest / self.src.name).write_bytes(self.patched)
+        (self.dest / "libQt6WaylandClient.so.6").symlink_to(self.src.name)
+        (self.dest / "keep.txt").write_text("keep")
+        removed = patcher.rollback(self.dest, supported=(self.build,))
+        self.assertIn(self.src.name, removed)
+        self.assertIn("libQt6WaylandClient.so.6", removed)
+        self.assertTrue((self.dest / "keep.txt").exists())
+
+    def test_rollback_legacy_requires_proven_ownership(self):
+        self.dest.mkdir()
+        (self.dest / self.src.name).write_bytes(b"not our patched library")
+        removed = patcher.rollback(self.dest, supported=(self.build,))
+        self.assertEqual(removed, [])
+        self.assertTrue((self.dest / self.src.name).exists())
+
+    def test_rollback_malformed_manifest_leaves_files(self):
+        self.install()
+        (self.dest / "manifest.json").write_text("{not json")
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue((self.dest / self.src.name).exists())
+        self.assertTrue((self.dest / "manifest.json").exists())
+
+    def test_rollback_corrupted_manifest_leaves_files(self):
+        self.install()
+        self.write_manifest(self.manifest(patched_sha256="0" * 64))
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue((self.dest / self.src.name).exists())
+
+
+class ManifestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.dest = self.root / "dest"
+        self.dest.mkdir()
+        self.data, self.meta = elf_fixture.build_fixture()
+        self.build = make_build(self.meta)
+        plan = patcher.validate_binary(self.data, "fixture", supported=(self.build,))
+        self.patched = patcher.build_patched_bytes(self.data, plan)
+        self.valid = {
+            "schema": 1,
+            "tool": "test",
+            "build": self.build.name,
+            "source": str(self.root / "libQt6WaylandClient.so.6.12.1"),
+            "source_sha256": self.meta["sha256"],
+            "source_build_id": self.meta["build_id"],
+            "patched_file": "libQt6WaylandClient.so.6.12.1",
+            "patched_sha256": self.meta["patched_sha256"],
+            "patched_at": "2027-01-01T00:00:00+00:00",
+        }
+
+    def put_manifest(self, obj=None, raw: str | None = None) -> None:
+        text = raw if raw is not None else json.dumps(self.valid if obj is None else obj)
+        (self.dest / "manifest.json").write_text(text)
+
+    def put_patched(self) -> None:
+        (self.dest / "libQt6WaylandClient.so.6.12.1").write_bytes(self.patched)
+        (self.dest / "libQt6WaylandClient.so.6").symlink_to("libQt6WaylandClient.so.6.12.1")
+
+    def test_valid_manifest_and_state(self):
+        self.put_manifest()
+        self.put_patched()
+        m = patcher.read_manifest(self.dest)
+        self.assertEqual(m["patched_file"], "libQt6WaylandClient.so.6.12.1")
+        self.assertEqual(patcher.dest_state(self.dest, self.meta["sha256"]), "current")
+        self.assertEqual(patcher.dest_state(self.dest, "0" * 64), "stale")
+
+    def test_invalid_json_rejected(self):
+        self.put_manifest(raw="{not json")
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+        self.assertEqual(patcher.dest_state(self.dest, None), "corrupt")
+
+    def test_json_array_rejected(self):
+        self.put_manifest(obj=[])
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+
+    def test_missing_required_field_rejected(self):
+        m = dict(self.valid)
+        del m["patched_sha256"]
+        self.put_manifest(obj=m)
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+
+    def test_wrong_field_types_rejected(self):
+        for key, bad in (("schema", "1"), ("source_sha256", 123),
+                         ("patched_file", ["x"]), ("patched_at", 5)):
+            with self.subTest(key=key):
+                m = dict(self.valid)
+                m[key] = bad
+                self.put_manifest(obj=m)
+                with self.assertRaises(patcher.ManifestError):
+                    patcher.read_manifest(self.dest)
+
+    def test_invalid_sha_rejected(self):
+        self.put_manifest(obj=dict(self.valid, patched_sha256="xyz"))
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+
+    def test_unsupported_schema_rejected(self):
+        self.put_manifest(obj=dict(self.valid, schema=2))
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+
+    def test_unexpected_filename_rejected(self):
+        self.put_manifest(obj=dict(self.valid, patched_file="evil.so"))
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+
+    def test_traversal_filename_rejected(self):
+        self.put_manifest(obj=dict(self.valid, patched_file="../libQt6WaylandClient.so.6.12.1"))
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+
+    def test_symlinked_manifest_rejected(self):
+        other = self.root / "other.json"
+        other.write_text(json.dumps(self.valid))
+        (self.dest / "manifest.json").symlink_to(other)
+        with self.assertRaises(patcher.ManifestError):
+            patcher.read_manifest(self.dest)
+
+    def test_symlinked_patched_library_is_corrupt(self):
+        outside = self.root / "outside.bin"
+        outside.write_bytes(self.patched)
+        self.put_manifest()
+        (self.dest / "libQt6WaylandClient.so.6.12.1").symlink_to(outside)
+        (self.dest / "libQt6WaylandClient.so.6").symlink_to("libQt6WaylandClient.so.6.12.1")
+        self.assertEqual(patcher.dest_state(self.dest, self.meta["sha256"]), "corrupt")
+
+    def test_missing_or_directory_target_is_corrupt(self):
+        self.put_manifest()
+        self.assertEqual(patcher.dest_state(self.dest, self.meta["sha256"]), "corrupt")
+        (self.dest / "libQt6WaylandClient.so.6.12.1").mkdir()
+        self.assertEqual(patcher.dest_state(self.dest, self.meta["sha256"]), "corrupt")
+
+    def test_empty_and_unexpected_states(self):
+        self.assertEqual(patcher.dest_state(self.dest, None), "empty")
+        (self.dest / "something.txt").write_text("x")
+        self.assertEqual(patcher.dest_state(self.dest, None), "unexpected")
+        self.assertEqual(patcher.dest_state(self.root / "missing", None), "absent")
+
+
+class MalformedElfTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.data, self.meta = elf_fixture.build_fixture()
+        self.build = make_build(self.meta)
+
+    def validate(self, data: bytes):
+        return patcher.validate_binary(data, "fixture", supported=(self.build,))
+
+    def mutated(self) -> bytearray:
+        return bytearray(self.data)
+
+    @staticmethod
+    def sh_off(data: bytes, idx: int) -> int:
+        e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+        e_shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+        return e_shoff + idx * e_shentsize
+
+    def set_sh(self, data: bytearray, idx: int, field_off: int, fmt: str, value) -> None:
+        struct.pack_into(fmt, data, self.sh_off(data, idx) + field_off, value)
+
+    def test_truncated_elf_header(self):
+        with self.assertRaises(patcher.ValidationError):
+            self.validate(self.data[:40])
+
+    def test_truncated_file(self):
+        with self.assertRaises(patcher.ValidationError):
+            self.validate(self.data[:200])
+
+    def test_section_header_offset_out_of_range(self):
+        d = self.mutated()
+        struct.pack_into("<Q", d, 0x28, 0x7FFFFFFF)
+        with self.assertRaises(patcher.ValidationError) as cm:
+            self.validate(bytes(d))
+        self.assertIn("section headers out of range", str(cm.exception))
+
+    def test_program_header_range_out_of_range(self):
+        d = self.mutated()
+        struct.pack_into("<Q", d, 0x20, 0x7FFFFFFF)
+        with self.assertRaises(patcher.ValidationError) as cm:
+            self.validate(bytes(d))
+        self.assertIn("program headers out of range", str(cm.exception))
+
+    def test_section_extends_beyond_eof(self):
+        d = self.mutated()
+        self.set_sh(d, 3, 32, "<Q", 0x7FFFFFFF)  # .dynsym sh_size
+        with self.assertRaises(patcher.ValidationError) as cm:
+            self.validate(bytes(d))
+        self.assertIn("extends beyond end of file", str(cm.exception))
+
+    def test_invalid_dynsym_entry_size(self):
+        d = self.mutated()
+        self.set_sh(d, 3, 56, "<Q", 8)  # .dynsym sh_entsize
+        with self.assertRaises(patcher.ValidationError) as cm:
+            patcher.Elf64(bytes(d), "fixture").dynamic_symbols()
+        self.assertIn(".dynsym entry size", str(cm.exception))
+        with self.assertRaises(patcher.ValidationError):
+            self.validate(bytes(d))
+
+    def test_string_table_offset_out_of_range(self):
+        d = self.mutated()
+        dynsym_off = struct.unpack_from("<Q", d, self.sh_off(d, 3) + 24)[0]
+        # updateScale symbol is entry 2; st_name is the first uint32
+        struct.pack_into("<I", d, dynsym_off + 2 * 24, 0xFFFFFF)
+        with self.assertRaises(patcher.ValidationError) as cm:
+            patcher.Elf64(bytes(d), "fixture").dynamic_symbols()
+        self.assertIn("string offset out of range", str(cm.exception))
+
+    def test_relocation_symbol_index_out_of_range(self):
+        d = self.mutated()
+        rela_off = struct.unpack_from("<Q", d, self.sh_off(d, 4) + 24)[0]
+        struct.pack_into("<Q", d, rela_off + 8, (9999 << 32) | 7)
+        with self.assertRaises(patcher.ValidationError) as cm:
+            patcher.Elf64(bytes(d), "fixture").plt_stub_for(patcher.SET_SCALE_SYMBOL)
+        self.assertIn("out-of-range symbol index", str(cm.exception))
+
+    def test_invalid_rela_entry_size(self):
+        d = self.mutated()
+        self.set_sh(d, 4, 56, "<Q", 8)  # .rela.plt sh_entsize
+        with self.assertRaises(patcher.ValidationError):
+            patcher.Elf64(bytes(d), "fixture").plt_stub_for(patcher.SET_SCALE_SYMBOL)
+
+    def test_malformed_dynamic_section(self):
+        d = self.mutated()
+        self.set_sh(d, 5, 32, "<Q", 10)  # .dynamic sh_size not a multiple of 16
+        with self.assertRaises(patcher.ValidationError) as cm:
+            patcher.Elf64(bytes(d), "fixture").soname()
+        self.assertIn("malformed .dynamic", str(cm.exception))
+
+    def test_dynamic_soname_out_of_range(self):
+        d = self.mutated()
+        dyn_off = struct.unpack_from("<Q", d, self.sh_off(d, 5) + 24)[0]
+        struct.pack_into("<Q", d, dyn_off + 8, 0xFFFFFF)  # DT_SONAME string offset
+        with self.assertRaises(patcher.ValidationError) as cm:
+            patcher.Elf64(bytes(d), "fixture").soname()
+        self.assertIn("string offset out of range", str(cm.exception))
+
+    def test_malformed_build_id_note(self):
+        d = self.mutated()
+        note_off = struct.unpack_from("<Q", d, self.sh_off(d, 1) + 24)[0]
+        struct.pack_into("<I", d, note_off, 0xFFFFFF)  # namesz beyond section
+        with self.assertRaises(patcher.ValidationError) as cm:
+            patcher.Elf64(bytes(d), "fixture").build_id()
+        self.assertIn("malformed build ID note", str(cm.exception))
+
+    def test_mutations_fail_cleanly(self):
+        import random
+        rng = random.Random(1234)
+        for _ in range(300):
+            d = bytearray(self.data)
+            for _ in range(rng.randint(1, 4)):
+                d[rng.randrange(len(d))] = rng.randrange(256)
+            try:
+                self.validate(bytes(d))
+            except patcher.ValidationError:
+                pass
 
 
 if __name__ == "__main__":

@@ -86,6 +86,14 @@ destination:
   (patch bytes in place, surrounding instructions intact, SHA-256 matches the
   expected patched digest) before the temporary file is atomically renamed
   into place; a manifest records source and patched hashes.
+- **Trusted manifest and fail-closed rollback:** the manifest is validated
+  strictly (JSON object, schema 1, required fields and types, 64-hex hashes,
+  build ID, plain library file name). Malformed, symlinked or mismatched
+  manifests are treated as corrupt state; `--rollback` refuses system
+  directories, path traversal, absolute or nested file names and symlinked
+  targets. Every file it removes is a direct child proven by the manifest hash
+  or, for legacy copies without a manifest, by the known patched SHA-256 of a
+  supported build; unrelated files are preserved.
 - **Stale detection and rollback:** `--status` reports unsupported builds,
   staleness and corruption; `--rollback` removes only the files this tool
   created (including legacy copies without a manifest) and leaves the system

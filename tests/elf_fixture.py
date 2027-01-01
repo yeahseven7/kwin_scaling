@@ -189,6 +189,9 @@ def build_fixture(*, build_id: bytes | None = None,
     data[64:64 + 112] = ph
 
     result = bytes(data)
+    patched = bytearray(result)
+    patch_at = fn_vaddr + PATCH_OFFSET
+    patched[patch_at:patch_at + 5] = bytes.fromhex("0f1f440000")
     meta = {
         "function_vaddr": fn_vaddr,
         "function_offset": fn_vaddr,
@@ -196,6 +199,7 @@ def build_fixture(*, build_id: bytes | None = None,
         "clamp_offset": CLAMP_OFFSET,
         "patch_offset": PATCH_OFFSET,
         "sha256": hashlib.sha256(result).hexdigest(),
+        "patched_sha256": hashlib.sha256(bytes(patched)).hexdigest(),
         "build_id": build_id.hex(),
         "soname": soname,
     }

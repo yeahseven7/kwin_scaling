@@ -34,6 +34,8 @@ import hashlib
 import json
 import os
 import pathlib
+import re
+import stat
 import struct
 import subprocess
 import sys
@@ -63,6 +65,8 @@ class SupportedBuild:
     function_size: int
     clamp_offset: int  # offset of the comisd inside the function
     patch_offset: int  # offset of the 5-byte jmp replaced by NOP5
+    library_filename: str  # expected file name of the patched library
+    patched_sha256: str  # SHA-256 of the patched library
 
 
 SUPPORTED_BUILDS: tuple[SupportedBuild, ...] = (
@@ -77,6 +81,8 @@ SUPPORTED_BUILDS: tuple[SupportedBuild, ...] = (
         function_size=0x127,
         clamp_offset=0x20,
         patch_offset=0x26,
+        library_filename="libQt6WaylandClient.so.6.12.1",
+        patched_sha256="c63712ad8b97f61018229f05be54c171291bee127efbe4ee19dd90ba73e7518a",
     ),
 )
 
@@ -140,6 +146,7 @@ ET_DYN = 3
 EM_X86_64 = 62
 PT_LOAD = 1
 DT_SONAME = 14
+SHT_NOBITS = 8
 STT_FUNC = 2
 
 
@@ -155,10 +162,13 @@ class Elf64:
             raise ValidationError(f"{label}: not a little-endian ELF (EI_DATA={data[5]})")
         if data[6] != 1:
             raise ValidationError(f"{label}: unexpected ELF version {data[6]}")
-        (self.e_type, self.e_machine, self.e_version, self.e_entry, self.e_phoff,
-         self.e_shoff, self.e_flags, self.e_ehsize, self.e_phentsize,
-         self.e_phnum, self.e_shentsize, self.e_shnum, self.e_shstrndx) = \
-            struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+        try:
+            (self.e_type, self.e_machine, self.e_version, self.e_entry, self.e_phoff,
+             self.e_shoff, self.e_flags, self.e_ehsize, self.e_phentsize,
+             self.e_phnum, self.e_shentsize, self.e_shnum, self.e_shstrndx) = \
+                struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+        except struct.error as exc:
+            raise ValidationError(f"{label}: truncated ELF header") from exc
         self.sections = self._read_sections()
         self.segments = self._read_segments()
 
@@ -177,6 +187,10 @@ class Elf64:
             raw.append({"index": i, "name_off": f[0], "type": f[1], "flags": f[2],
                         "addr": f[3], "offset": f[4], "size": f[5], "link": f[6],
                         "info": f[7], "align": f[8], "entsize": f[9]})
+        for s in raw:
+            if s["type"] != SHT_NOBITS and (s["offset"] > len(d) or s["size"] > len(d) - s["offset"]):
+                raise ValidationError(
+                    f"{self.label}: section {s['index']} extends beyond end of file")
         if self.e_shstrndx >= len(raw):
             raise ValidationError(f"{self.label}: invalid section string table index")
         strtab = raw[self.e_shstrndx]
@@ -193,15 +207,24 @@ class Elf64:
             for i in range(self.e_phnum):
                 off = self.e_phoff + i * self.e_phentsize
                 f = struct.unpack_from("<IIQQQQQQ", d, off)
+                if f[5] and (f[2] > len(d) or f[5] > len(d) - f[2]):
+                    raise ValidationError(
+                        f"{self.label}: program header {i} extends beyond end of file")
                 segs.append({"type": f[0], "flags": f[1], "offset": f[2], "vaddr": f[3],
                              "filesz": f[5], "memsz": f[6]})
         return segs
 
     def _cstring(self, offset: int, limit_start: int, limit_size: int) -> str:
-        end = self.data.find(b"\x00", offset, limit_start + limit_size)
-        if offset < 0 or end == -1 or offset >= len(self.data):
+        d = self.data
+        limit_end = limit_start + limit_size
+        if limit_size <= 0 or limit_start < 0 or limit_end > len(d):
+            raise ValidationError(f"{self.label}: string table range out of bounds")
+        if offset < limit_start or offset >= limit_end:
             raise ValidationError(f"{self.label}: string offset out of range")
-        return self.data[offset:end].decode("utf-8", "replace")
+        end = d.find(b"\x00", offset, limit_end)
+        if end == -1:
+            raise ValidationError(f"{self.label}: unterminated string in string table")
+        return d[offset:end].decode("utf-8", "replace")
 
     def section(self, name: str) -> dict:
         for s in self.sections:
@@ -234,8 +257,11 @@ class Elf64:
     def soname(self) -> str:
         dyn = self.section(".dynamic")
         dynstr = self.section(".dynstr")
+        entsize = dyn["entsize"] or 16
+        if entsize < 16 or dyn["size"] % entsize:
+            raise ValidationError(f"{self.label}: malformed .dynamic section size")
         entries = []
-        for off in range(dyn["offset"], dyn["offset"] + dyn["size"], 16):
+        for off in range(dyn["offset"], dyn["offset"] + dyn["size"], entsize):
             tag, val = struct.unpack_from("<qQ", self.data, off)
             if tag == 0:
                 break
@@ -253,8 +279,12 @@ class Elf64:
         while off + 12 <= end:
             namesz, descsz, ntype = struct.unpack_from("<III", d, off)
             name_off = off + 12
-            desc_off = name_off + ((namesz + 3) & ~3)
-            next_off = desc_off + ((descsz + 3) & ~3)
+            padded_names = (namesz + 3) & ~3
+            desc_off = name_off + padded_names
+            padded_desc = (descsz + 3) & ~3
+            next_off = desc_off + padded_desc
+            if padded_names < namesz or padded_desc < descsz or next_off > end:
+                raise ValidationError(f"{self.label}: malformed build ID note")
             name = d[name_off:name_off + namesz].rstrip(b"\x00")
             if ntype == 3 and name == b"GNU":
                 return d[desc_off:desc_off + descsz].hex()
@@ -266,7 +296,7 @@ class Elf64:
         sym = self.section(".dynsym")
         strtab = self.section(".dynstr")
         entsize = sym["entsize"] or 24
-        if entsize < 24:
+        if entsize < 24 or sym["size"] % entsize:
             raise ValidationError(f"{self.label}: invalid .dynsym entry size")
         out: dict[str, tuple[int, int, int]] = {}
         for off in range(sym["offset"], sym["offset"] + sym["size"], entsize):
@@ -287,6 +317,11 @@ class Elf64:
         strtab = self.section(".dynstr")
         entsize = rela["entsize"] or 24
         sym_entsize = sym["entsize"] or 24
+        if entsize < 24 or rela["size"] % entsize:
+            raise ValidationError(f"{self.label}: invalid .rela.plt entry size")
+        if sym_entsize < 24 or sym["size"] % sym_entsize:
+            raise ValidationError(f"{self.label}: invalid .dynsym entry size")
+        n_syms = sym["size"] // sym_entsize
         plt = None
         for name in (".plt.sec", ".plt"):
             if self.has_section(name):
@@ -298,6 +333,9 @@ class Elf64:
         for off in range(rela["offset"], rela["offset"] + rela["size"], entsize):
             _r_offset, r_info, _r_addend = struct.unpack_from("<QQq", self.data, off)
             sym_idx = r_info >> 32
+            if sym_idx >= n_syms:
+                raise ValidationError(
+                    f"{self.label}: relocation references out-of-range symbol index {sym_idx}")
             sym_off = sym["offset"] + sym_idx * sym_entsize
             st_name = struct.unpack_from("<I", self.data, sym_off)[0]
             nm = self._cstring(strtab["offset"] + st_name, strtab["offset"], strtab["size"])
@@ -391,6 +429,16 @@ def validate_binary(data: bytes, label: str = "library",
                     supported: Sequence[SupportedBuild] = SUPPORTED_BUILDS,
                     installed_rpm_version: str | None = None) -> PatchPlan:
     """Validate the library and return the plan for patching it."""
+    try:
+        return _validate_binary(data, label, supported, installed_rpm_version)
+    except ValidationError:
+        raise
+    except (struct.error, IndexError, KeyError, ValueError, OverflowError, UnicodeError) as exc:
+        raise ValidationError(f"{label}: malformed ELF ({type(exc).__name__}: {exc})") from exc
+
+
+def _validate_binary(data: bytes, label: str, supported: Sequence[SupportedBuild],
+                     installed_rpm_version: str | None) -> PatchPlan:
     elf = Elf64(data, label)
     if elf.e_type != ET_DYN:
         raise ValidationError(f"{label}: not a shared object (e_type={elf.e_type})")
@@ -467,7 +515,19 @@ def verify_patched_bytes(data: bytes, plan: PatchPlan) -> None:
 
 MANIFEST_NAME = "manifest.json"
 LINK_NAME = "libQt6WaylandClient.so.6"
+MANIFEST_SCHEMA = 1
 SYSTEM_PREFIXES = ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/boot")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_BUILD_ID_RE = re.compile(r"[0-9a-f]{8,128}")
+_LIBRARY_NAME_RE = re.compile(r"libQt6WaylandClient\.so\.6(?:\.[0-9]+)+")
+_REQUIRED_MANIFEST_FIELDS = (
+    "tool", "build", "source", "source_sha256", "source_build_id",
+    "patched_file", "patched_sha256",
+)
+
+
+class ManifestError(StateError):
+    """The manifest or the destination layout cannot be trusted."""
 
 
 def _system_path(p: pathlib.Path) -> bool:
@@ -475,63 +535,179 @@ def _system_path(p: pathlib.Path) -> bool:
     return any(resolved == pre or resolved.startswith(pre + "/") for pre in SYSTEM_PREFIXES)
 
 
+def _safe_child_name(name: object) -> str:
+    """Validate a manifest-supplied file name: a plain library file name."""
+    if not isinstance(name, str) or not name:
+        raise ManifestError("patched_file must be a non-empty string")
+    if "\x00" in name or "/" in name or "\\" in name:
+        raise ManifestError(f"patched_file must be a plain file name, got {name!r}")
+    if name in (".", "..") or os.path.basename(name) != name:
+        raise ManifestError(f"unexpected patched_file name {name!r}")
+    if not _LIBRARY_NAME_RE.fullmatch(name):
+        raise ManifestError(f"unexpected patched_file name {name!r}")
+    return name
+
+
+def validate_manifest(obj: object) -> dict:
+    """Strictly validate a parsed manifest. Raises ManifestError."""
+    if not isinstance(obj, dict):
+        raise ManifestError("manifest must be a JSON object")
+    schema = obj.get("schema")
+    if type(schema) is not int or schema != MANIFEST_SCHEMA:
+        raise ManifestError(f"unsupported manifest schema {schema!r}")
+    for field in _REQUIRED_MANIFEST_FIELDS:
+        if field not in obj:
+            raise ManifestError(f"manifest is missing required field {field!r}")
+        value = obj[field]
+        if not isinstance(value, str) or not value:
+            raise ManifestError(f"manifest field {field!r} must be a non-empty string")
+        if "\x00" in value:
+            raise ManifestError(f"manifest field {field!r} contains a NUL byte")
+    if not _SHA256_RE.fullmatch(obj["source_sha256"]):
+        raise ManifestError("manifest source_sha256 is not a SHA-256 hex digest")
+    if not _SHA256_RE.fullmatch(obj["patched_sha256"]):
+        raise ManifestError("manifest patched_sha256 is not a SHA-256 hex digest")
+    if not _BUILD_ID_RE.fullmatch(obj["source_build_id"]):
+        raise ManifestError("manifest source_build_id is not a valid build ID")
+    _safe_child_name(obj["patched_file"])
+    patched_at = obj.get("patched_at")
+    if patched_at is not None and not isinstance(patched_at, str):
+        raise ManifestError("manifest patched_at must be a string")
+    return obj
+
+
 def read_manifest(dest: pathlib.Path) -> dict | None:
+    """Read and validate the manifest. Returns None only if none exists."""
     mf = dest / MANIFEST_NAME
-    if not mf.is_file():
+    if not mf.exists() and not mf.is_symlink():
         return None
     try:
-        return json.loads(mf.read_text())
-    except (OSError, ValueError) as exc:
-        raise StateError(f"cannot read {mf}: {exc}") from exc
+        st = mf.lstat()
+    except OSError as exc:
+        raise ManifestError(f"cannot stat {mf}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ManifestError(f"{mf} is not a regular file")
+    try:
+        text = mf.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ManifestError(f"cannot read {mf}: {exc}") from exc
+    try:
+        obj = json.loads(text)
+    except ValueError as exc:
+        raise ManifestError(f"malformed manifest JSON: {exc}") from exc
+    return validate_manifest(obj)
+
+
+def _regular_file_sha(path: pathlib.Path) -> str | None:
+    """SHA-256 of a regular, non-symlink file; None if it is anything else."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def dest_state(dest: pathlib.Path, current_sha: str | None) -> str:
     """Classify the destination directory.
 
     Returns one of: 'absent', 'empty', 'current', 'stale', 'corrupt', 'unexpected'.
+    Never raises for malformed or hostile directory contents.
     """
-    if not dest.exists():
+    if not dest.exists() and not dest.is_symlink():
         return "absent"
-    files = sorted(p.name for p in dest.iterdir())
-    if not files:
+    if dest.is_symlink() or not dest.is_dir():
+        return "corrupt"
+    try:
+        entries = list(dest.iterdir())
+    except OSError:
+        return "corrupt"
+    if not entries:
         return "empty"
     try:
         manifest = read_manifest(dest)
-    except StateError:
+    except ManifestError:
         return "corrupt"
     if manifest is None:
         return "unexpected"
-    patched_file = manifest.get("patched_file")
-    expected_sha = manifest.get("patched_sha256")
-    target = dest / patched_file if isinstance(patched_file, str) else None
-    if target is None or not target.is_file():
+    name = manifest["patched_file"]
+    target = dest / name
+    if _regular_file_sha(target) != manifest["patched_sha256"]:
         return "corrupt"
-    actual = hashlib.sha256(target.read_bytes()).hexdigest()
-    if actual != expected_sha:
+    link = dest / LINK_NAME
+    try:
+        if not link.is_symlink() or os.readlink(link) != name:
+            return "corrupt"
+    except OSError:
         return "corrupt"
-    if current_sha is not None and manifest.get("source_sha256") != current_sha:
+    if current_sha is not None and manifest["source_sha256"] != current_sha:
         return "stale"
     return "current"
 
 
-def rollback(dest: pathlib.Path) -> list[str]:
+def rollback(dest: pathlib.Path, *,
+             supported: Sequence[SupportedBuild] = SUPPORTED_BUILDS) -> list[str]:
+    """Remove files owned by this tool from dest, failing closed otherwise.
+
+    Only direct children of a plain, non-system destination directory can be
+    removed, and each one must be proven to belong to this tool: either via
+    the validated manifest or, for legacy copies without a manifest, by
+    matching the known patched SHA-256 of a supported build. Untrusted or
+    malformed state causes a StateError before anything is deleted.
+    """
+    if _system_path(dest):
+        raise StateError(f"refusing to modify a system directory: {dest}")
+    if not dest.exists() and not dest.is_symlink():
+        return []
+    if dest.is_symlink() or not dest.is_dir():
+        raise StateError(f"destination is not a plain directory: {dest}")
     removed: list[str] = []
-    if not dest.exists():
-        return removed
-    names = {MANIFEST_NAME, "libQt6WaylandClient.so.6", "libQt6WaylandClient.so.6.12.1"}
-    manifest = None
-    try:
-        manifest = read_manifest(dest)
-    except StateError:
-        pass
-    if manifest:
-        if isinstance(manifest.get("patched_file"), str):
-            names.add(manifest["patched_file"])
-    for name in sorted(names):
-        p = dest / name
-        if p.is_symlink() or p.is_file():
-            p.unlink()
-            removed.append(name)
+    mf = dest / MANIFEST_NAME
+    has_manifest = mf.exists() or mf.is_symlink()
+    if has_manifest:
+        try:
+            manifest = read_manifest(dest)
+        except ManifestError as exc:
+            raise StateError(f"refusing to roll back: invalid manifest ({exc})") from exc
+        if manifest is None:
+            raise StateError("refusing to roll back: manifest disappeared")
+        name = manifest["patched_file"]
+        target = dest / name
+        actual = _regular_file_sha(target)
+        if actual is None:
+            raise StateError(f"refusing to roll back: {target} is not a regular file")
+        if actual != manifest["patched_sha256"]:
+            raise StateError("refusing to roll back: patched file does not match the manifest")
+        link = dest / LINK_NAME
+        if link.exists() or link.is_symlink():
+            if not link.is_symlink() or os.readlink(link) != name:
+                raise StateError(f"refusing to roll back: {link} is not the expected symlink")
+            link.unlink()
+            removed.append(LINK_NAME)
+        target.unlink()
+        removed.append(name)
+        mf.unlink()
+        removed.append(MANIFEST_NAME)
+    else:
+        by_digest = {b.patched_sha256: b.library_filename for b in supported}
+        for filename in sorted(set(by_digest.values())):
+            digest = _regular_file_sha(dest / filename)
+            if digest is None or by_digest.get(digest) != filename:
+                continue
+            link = dest / LINK_NAME
+            if link.is_symlink():
+                try:
+                    if os.readlink(link) == filename:
+                        link.unlink()
+                        removed.append(LINK_NAME)
+                except OSError:
+                    pass
+            (dest / filename).unlink()
+            removed.append(filename)
     try:
         dest.rmdir()
     except OSError:
@@ -600,10 +776,17 @@ def install(source: pathlib.Path, dest: pathlib.Path, *,
 
     patched = build_patched_bytes(data, plan)
     patched_sha = hashlib.sha256(patched).hexdigest()
+    if patched_sha != plan.build.patched_sha256:
+        raise ValidationError("verification failed: patched digest does not match the supported build")
     verify_patched_bytes(patched, plan)
 
-    dest.mkdir(parents=True, exist_ok=True)
     target_name = src.name
+    try:
+        _safe_child_name(target_name)
+    except ManifestError as exc:
+        raise ValidationError(f"unexpected library file name {target_name!r}") from exc
+
+    dest.mkdir(parents=True, exist_ok=True)
     target = dest / target_name
     link = dest / LINK_NAME
 
