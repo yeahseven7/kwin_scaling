@@ -1,34 +1,57 @@
 # Technical audit: KDE Scaling
 
-**Audit date:** 2026-12-31  
-**Target:** Fedora KDE Plasma 6 / KWin 6, Wayland; initial reference environment is KWin 6.8.4 and Qt 6.12.1  
-**Repository status at audit:** documentation-only baseline
+**Audit date:** 2026-12-31 (documentation-only baseline)
+**Updated:** 2027-01-02 (measurements and prototype results recorded)
+**Target:** Fedora KDE Plasma 6 / KWin 6, Wayland; reference environment KWin 6.8.4 and Qt 6.12.1
 
-## Findings
+The authoritative explanation of the root cause and its measurements is
+`ROOT_CAUSE_REPORT.md`. This file records how the audit evolved: what was
+hypothesised before measuring, what is now established, and what remains open.
 
-### 1. Fractional scaling is a client/compositor contract
+## Earlier hypotheses (2026-12-31, not yet measured)
 
-The Wayland `wp_fractional_scale_v1` protocol communicates a preferred scale as an integer numerator over 120. A client that uses the protocol with `wp_viewporter` renders a buffer at the requested scale and sets a logical destination size; the surface buffer scale remains 1. This means application/toolkit buffer dimensions and compositor presentation must be examined together.
+1. **Fractional scaling is a client/compositor contract.** `wp_fractional_scale_v1` communicates a preferred scale as an integer over 120; a client using it with `wp_viewporter` renders a buffer at that scale and sets a logical destination size. Application/toolkit buffer dimensions and compositor presentation had to be examined together.
+2. **Qt warns that integer scales are simplest.** Qt 6.12 documents integer scale factors as preferred and warns that fractional scaling can produce artifacts. That was a reason to test Qt separately, not evidence of Qt's responsibility.
+3. **75% needs special scrutiny.** Below 1.0 a compliant client renders fewer buffer pixels than logical surface pixels; whether that looks soft depended on the whole path.
+4. **Sharpening is not a fix.** A global sharpening pass cannot restore detail that was never rendered.
 
-### 2. Qt's own documentation warns that integer scales are simplest
+## Findings supported by measurements
 
-Qt 6.12 documents device-independent coordinates mapped to device pixels through the device-pixel ratio. It says integer scale factors are preferred and that 25% increments can also give good results, while warning that fractional scaling can produce visual artifacts in some applications. This is a reason to test Qt and non-Qt clients separately, not evidence that Qt alone is responsible.
+Measured on the reference machine (Fedora 45, KWin 6.8.4, Qt 6.12.1) at 0.75
+output scale; full data, protocol traces and per-layer evidence are in
+`ROOT_CAUSE_REPORT.md`.
 
-### 3. A 75% setting needs special scrutiny
+- **Root cause:** Qt 6.12.1 clamps the `wp_fractional_scale_v1` preferred scale to `>= 1.0` in `QWaylandWindow::updateScale()`. Qt therefore renders 1 buffer pixel per logical pixel at 0.75 (e.g. 640x480 buffer for a 640x480 logical surface) and KWin shrinks the buffer 0.75x with `GL_LINEAR`.
+- **KWin and the protocol are correct:** KWin advertises the fractional-scale protocol and `wp_viewporter`, sends `preferred_scale(90)` for 0.75, and rounds logical geometry to physical pixels.
+- **GTK4 is correct:** `zenity` renders a 430x203 buffer for a 573x270 logical surface (0.75 native) and is crisp.
+- **XWayland is sharp but stays at 100% size:** X11 windows render 1:1 physical and do not follow scales below 1.0.
+- **The compositor runs on the Intel iGPU** (Mesa 26.3.2, OpenGL ES); the NVIDIA GPU is not in the desktop path, so it is not a blur source.
+- **Font hinting is not the cause**; the same font renders crisp when rasterised at 0.75 and soft when downscaled from 1.0.
 
-At a scale below 1.0, a client following the preferred fractional scale may render fewer buffer pixels than its logical surface dimensions. Whether that produces visible softness depends on the complete rendering path and the application's own rendering behavior. A global sharpening pass is not a root-cause fix and cannot restore detail that was never present in the source buffer.
+## Experimental prototype results
 
-## Investigation plan
+- A user-local patched copy of `libQt6WaylandClient` with the clamp branch NOPed makes Qt render native 0.75/0.8/0.9 buffers (480x360, 512x384, 576x432 for a 640x480 surface) while 1.0 and 1.25 stay unchanged; sharpness metrics improved and Qt Widgets / Qt Quick windows laid out correctly.
+- The prototype is opt-in, never modifies system libraries, is pinned to the exact Fedora 45 `qt6-qtwayland 6.12.1-1.fc45.x86_64` build (SHA-256, build ID, SONAME, instruction sequence validated), and is described in `PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md`.
 
-1. Capture exact output mode, scale setting, session type, KWin/Qt versions, and advertised Wayland protocols.
-2. Compare 75%, 80%, 90%, and 100% using the same applications, fonts, window sizes, and screenshot method.
-3. Compare a Qt Widgets app, a Qt Quick app, a GTK app, and an XWayland app where available.
-4. Inspect buffer dimensions and fractional-scale events for representative Wayland clients.
-5. Attribute each artifact to client rendering, toolkit scale handling, KWin composition, or output presentation before proposing a patch.
+## Remaining uncertainties
+
+- Only one output (eDP-1) and one KWin version (6.8.4) were tested; other connectors, mixed-DPI setups and other compositors are unverified.
+- Qt states it does not support fractional scales below 100%; only three Qt clients (KWrite, System Settings, the qtprobe test app) were checked at 0.75 for layout regressions.
+- No performance or frame-time benchmark was taken.
+- The correct long-term fix is the source-level change in qtbase (upstream Qt or a Fedora patch); the binary patch is a test vehicle only.
+- Other fractional scales above 100% were not part of this investigation; existing behaviour there is unchanged.
+
+## Investigation plan (executed for the 75% case)
+
+1. Captured output mode, scale, session, KWin/Qt versions and advertised protocols. Done.
+2. Compared 75%, 80%, 90%, 100% (and 125% for the patched library). Done.
+3. Compared Qt Widgets, Qt Quick, GTK4 (`zenity`) and XWayland (`kwrite` via `QT_QPA_PLATFORM=xcb`). Done.
+4. Inspected `wp_fractional_scale_v1` events and buffer dimensions with `WAYLAND_DEBUG=1`. Done.
+5. Attributed the artifacts to the client before proposing a patch. Done.
 
 ## First local data collection
 
-Run `tools/collect-environment.sh` from this repository in the target Plasma Wayland session. It only prints diagnostic information; it does not change display settings or capture screenshots.
+Run `tools/collect-environment.sh` from this repository in the target Plasma Wayland session to reproduce the environment baseline. It only prints diagnostic information; it does not change display settings or capture screenshots.
 
 ## References
 
