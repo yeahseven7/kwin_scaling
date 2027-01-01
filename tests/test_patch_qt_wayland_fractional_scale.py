@@ -30,6 +30,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import elf_fixture  # noqa: E402
 
 
+def patch_supported(testcase, *builds) -> None:
+    """Point the module's SUPPORTED_BUILDS at synthetic fixtures for this test."""
+    original = patcher.SUPPORTED_BUILDS
+    patcher.SUPPORTED_BUILDS = tuple(builds)
+    testcase.addCleanup(setattr, patcher, "SUPPORTED_BUILDS", original)
+
+
 def make_build(meta: dict, **overrides) -> object:
     fields = dict(
         name="test fixture build",
@@ -184,6 +191,7 @@ class InstallTests(unittest.TestCase):
         self.data, self.meta = elf_fixture.build_fixture()
         self.src.write_bytes(self.data)
         self.build = make_build(self.meta)
+        patch_supported(self, self.build)
         self.dest = self.root / "dest"
 
     def install(self, **kwargs):
@@ -302,6 +310,7 @@ class RollbackSecurityTests(unittest.TestCase):
         self.data, self.meta = elf_fixture.build_fixture()
         self.src.write_bytes(self.data)
         self.build = make_build(self.meta)
+        patch_supported(self, self.build)
         self.dest = self.root / "dest"
         self.patched = self.patched_bytes()
 
@@ -447,6 +456,7 @@ class ManifestTests(unittest.TestCase):
         self.dest.mkdir()
         self.data, self.meta = elf_fixture.build_fixture()
         self.build = make_build(self.meta)
+        patch_supported(self, self.build)
         plan = patcher.validate_binary(self.data, "fixture", supported=(self.build,))
         self.patched = patcher.build_patched_bytes(self.data, plan)
         self.valid = {
@@ -668,6 +678,94 @@ class MalformedElfTests(unittest.TestCase):
                 self.validate(bytes(d))
             except patcher.ValidationError:
                 pass
+
+
+class ManifestOwnershipTests(unittest.TestCase):
+    """Manifest build fields must match a pinned SUPPORTED_BUILDS record."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.src_dir = self.root / "src"
+        self.src_dir.mkdir()
+        self.src = self.src_dir / "libQt6WaylandClient.so.6.12.1"
+        self.data, self.meta = elf_fixture.build_fixture()
+        self.src.write_bytes(self.data)
+        self.build = make_build(self.meta)
+        patch_supported(self, self.build)
+        self.dest = self.root / "dest"
+        code = patcher.install(self.src, self.dest, supported=(self.build,),
+                               rpm_lookup=lambda _n: None, out=lambda _s: None)
+        self.assertEqual(code, 0)
+        self.manifest_path = self.dest / "manifest.json"
+        self.patched_name = self.src.name
+
+    def tamper(self, **changes) -> None:
+        m = json.loads(self.manifest_path.read_text())
+        m.update(changes)
+        self.manifest_path.write_text(json.dumps(m))
+
+    def assertRefused(self) -> None:
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue((self.dest / self.patched_name).exists())
+        self.assertTrue(self.manifest_path.exists())
+
+    def test_genuine_install_rolls_back_and_keeps_unrelated(self):
+        (self.dest / "notes.txt").write_text("unrelated")
+        removed = patcher.rollback(self.dest)
+        self.assertIn(self.patched_name, removed)
+        self.assertIn("manifest.json", removed)
+        self.assertFalse(self.manifest_path.exists())
+        self.assertTrue((self.dest / "notes.txt").exists())
+
+    def test_repointed_hash_to_unrelated_file_refused(self):
+        import hashlib as _hashlib
+        unrelated = self.dest / "libQt6WaylandClient.so.6.99.9"
+        unrelated.write_bytes(b"unrelated file")
+        self.tamper(patched_file=unrelated.name,
+                    patched_sha256=_hashlib.sha256(b"unrelated file").hexdigest())
+        with self.assertRaises(patcher.StateError):
+            patcher.rollback(self.dest)
+        self.assertTrue(unrelated.exists())
+        self.assertTrue((self.dest / self.patched_name).exists())
+
+    def test_changed_patched_hash_refused(self):
+        self.tamper(patched_sha256="1" * 64)
+        self.assertRefused()
+
+    def test_forged_build_name_refused(self):
+        self.tamper(build="Forged Build 9.9.9")
+        self.assertRefused()
+
+    def test_changed_source_hash_refused(self):
+        self.tamper(source_sha256="2" * 64)
+        self.assertRefused()
+
+    def test_changed_build_id_refused(self):
+        self.tamper(source_build_id="3" * 40)
+        self.assertRefused()
+
+    def test_patched_filename_of_another_build_refused(self):
+        import dataclasses
+        other = dataclasses.replace(self.build, name="other build",
+                                    library_filename="libQt6WaylandClient.so.6.13.0")
+        patcher.SUPPORTED_BUILDS = (self.build, other)
+        self.tamper(patched_file=other.library_filename)
+        self.assertRefused()
+
+    def test_modified_manifest_marked_corrupt(self):
+        self.tamper(build="Forged Build 9.9.9")
+        self.assertEqual(patcher.dest_state(self.dest, self.meta["sha256"]), "corrupt")
+        code = patcher.install(self.src, self.dest, supported=(self.build,),
+                               rpm_lookup=lambda _n: None, out=lambda _s: None)
+        self.assertEqual(code, 2)
+        self.assertTrue((self.dest / self.patched_name).exists())
+
+    def test_unknown_build_record_not_accepted(self):
+        self.tamper(build="unknown", source_sha256=self.meta["sha256"])
+        self.assertRefused()
 
 
 if __name__ == "__main__":

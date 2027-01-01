@@ -576,8 +576,30 @@ def validate_manifest(obj: object) -> dict:
     return obj
 
 
-def read_manifest(dest: pathlib.Path) -> dict | None:
+def resolve_manifest_build(manifest: dict,
+                           supported: Sequence[SupportedBuild]) -> SupportedBuild:
+    """Match a structurally valid manifest against a pinned supported build.
+
+    A manifest is only trusted when every build-specific field (build name,
+    source hash, build ID, patched file name and expected patched hash) equals
+    the same SUPPORTED_BUILDS record. The manifest's own hashes are never used
+    as independent proof of ownership.
+    """
+    for build in supported:
+        if (manifest["build"] == build.name
+                and manifest["source_sha256"] == build.sha256
+                and manifest["source_build_id"] == build.build_id
+                and manifest["patched_file"] == build.library_filename
+                and manifest["patched_sha256"] == build.patched_sha256):
+            return build
+    raise ManifestError("manifest does not match any supported build")
+
+
+def read_manifest(dest: pathlib.Path, *,
+                  supported: Sequence[SupportedBuild] | None = None) -> dict | None:
     """Read and validate the manifest. Returns None only if none exists."""
+    if supported is None:
+        supported = SUPPORTED_BUILDS
     mf = dest / MANIFEST_NAME
     if not mf.exists() and not mf.is_symlink():
         return None
@@ -595,7 +617,9 @@ def read_manifest(dest: pathlib.Path) -> dict | None:
         obj = json.loads(text)
     except ValueError as exc:
         raise ManifestError(f"malformed manifest JSON: {exc}") from exc
-    return validate_manifest(obj)
+    manifest = validate_manifest(obj)
+    resolve_manifest_build(manifest, supported)
+    return manifest
 
 
 def _regular_file_sha(path: pathlib.Path) -> str | None:
@@ -612,12 +636,15 @@ def _regular_file_sha(path: pathlib.Path) -> str | None:
         return None
 
 
-def dest_state(dest: pathlib.Path, current_sha: str | None) -> str:
+def dest_state(dest: pathlib.Path, current_sha: str | None, *,
+               supported: Sequence[SupportedBuild] | None = None) -> str:
     """Classify the destination directory.
 
     Returns one of: 'absent', 'empty', 'current', 'stale', 'corrupt', 'unexpected'.
     Never raises for malformed or hostile directory contents.
     """
+    if supported is None:
+        supported = SUPPORTED_BUILDS
     if not dest.exists() and not dest.is_symlink():
         return "absent"
     if dest.is_symlink() or not dest.is_dir():
@@ -629,14 +656,15 @@ def dest_state(dest: pathlib.Path, current_sha: str | None) -> str:
     if not entries:
         return "empty"
     try:
-        manifest = read_manifest(dest)
+        manifest = read_manifest(dest, supported=supported)
+        if manifest is None:
+            return "unexpected"
+        build = resolve_manifest_build(manifest, supported)
     except ManifestError:
         return "corrupt"
-    if manifest is None:
-        return "unexpected"
-    name = manifest["patched_file"]
+    name = build.library_filename
     target = dest / name
-    if _regular_file_sha(target) != manifest["patched_sha256"]:
+    if _regular_file_sha(target) != build.patched_sha256:
         return "corrupt"
     link = dest / LINK_NAME
     try:
@@ -644,13 +672,13 @@ def dest_state(dest: pathlib.Path, current_sha: str | None) -> str:
             return "corrupt"
     except OSError:
         return "corrupt"
-    if current_sha is not None and manifest["source_sha256"] != current_sha:
+    if current_sha is not None and build.sha256 != current_sha:
         return "stale"
     return "current"
 
 
 def rollback(dest: pathlib.Path, *,
-             supported: Sequence[SupportedBuild] = SUPPORTED_BUILDS) -> list[str]:
+             supported: Sequence[SupportedBuild] | None = None) -> list[str]:
     """Remove files owned by this tool from dest, failing closed otherwise.
 
     Only direct children of a plain, non-system destination directory can be
@@ -659,6 +687,8 @@ def rollback(dest: pathlib.Path, *,
     matching the known patched SHA-256 of a supported build. Untrusted or
     malformed state causes a StateError before anything is deleted.
     """
+    if supported is None:
+        supported = SUPPORTED_BUILDS
     if _system_path(dest):
         raise StateError(f"refusing to modify a system directory: {dest}")
     if not dest.exists() and not dest.is_symlink():
@@ -670,18 +700,20 @@ def rollback(dest: pathlib.Path, *,
     has_manifest = mf.exists() or mf.is_symlink()
     if has_manifest:
         try:
-            manifest = read_manifest(dest)
+            manifest = read_manifest(dest, supported=supported)
+            if manifest is None:
+                raise StateError("refusing to roll back: manifest disappeared")
+            build = resolve_manifest_build(manifest, supported)
         except ManifestError as exc:
             raise StateError(f"refusing to roll back: invalid manifest ({exc})") from exc
-        if manifest is None:
-            raise StateError("refusing to roll back: manifest disappeared")
-        name = manifest["patched_file"]
+        name = build.library_filename
         target = dest / name
         actual = _regular_file_sha(target)
         if actual is None:
             raise StateError(f"refusing to roll back: {target} is not a regular file")
-        if actual != manifest["patched_sha256"]:
-            raise StateError("refusing to roll back: patched file does not match the manifest")
+        if actual != build.patched_sha256:
+            raise StateError(
+                "refusing to roll back: patched file does not match the supported build's hash")
         link = dest / LINK_NAME
         if link.exists() or link.is_symlink():
             if not link.is_symlink() or os.readlink(link) != name:
@@ -761,7 +793,7 @@ def install(source: pathlib.Path, dest: pathlib.Path, *,
         raise ValidationError(
             f"installed {plan.build.rpm_name} is {actual_rpm}, supported build is {plan.build.rpm_version}")
 
-    state = dest_state(dest, digest)
+    state = dest_state(dest, digest, supported=supported)
     if state == "current":
         out(f"already patched: {dest} matches the installed library; nothing to do")
         return 0
@@ -866,7 +898,7 @@ def status(source: pathlib.Path, dest: pathlib.Path, *,
             rv = rpm_lookup(b.rpm_name)
             if rv is not None:
                 print_(f"rpm:      {b.rpm_name} {rv} (expected {b.rpm_version})")
-        state = dest_state(dest, digest)
+        state = dest_state(dest, digest, supported=supported)
         print_(f"patched:  {dest}: {state}")
         if state == "stale":
             print_("warning: the patched copy was built from a different Qt library version; "
