@@ -33,7 +33,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install test dependencies
-        run: python -m pip install --upgrade pip Pillow
+        run: python -m pip install --upgrade pip Pillow numpy
 
       - name: Compile Python sources
         run: |
