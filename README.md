@@ -29,6 +29,13 @@ Start with measurement and source-level investigation of the actual Fedora KDE/K
 4. **Root-cause report** — document which layer causes each reproducible artifact before changing code.
 5. **Prototype and validation** — implement the narrowest justified fix and compare it objectively against the baseline.
 
+## Current status
+
+- `docs/ROOT_CAUSE_REPORT.md` — measurements from the target machine and the root cause: Qt 6.12 clamps the fractional scale to >= 1.0, so KWin bilinearly shrinks the 1x buffer at 75%; GTK4 and the KWin side are correct.
+- `docs/PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md` — verified user-local prototype that removes the clamp (buffer sizes, scale sweep, limitations).
+- `tools/patch-qt-wayland-fractional-scale.py` — helper that creates the patched user-local library.
+- `tools/qtprobe/` — reproducible Qt measurement probe.
+
 ## Non-goals
 
 - Do not trade legibility for smaller UI.
