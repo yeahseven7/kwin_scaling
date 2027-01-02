@@ -59,7 +59,7 @@ buffer/destination sizes come from the `WAYLAND_DEBUG=1` trace.
 `run-before-after.py` automates the whole comparison on the live KWin session:
 for each requested scale it runs the probe once with the system library and
 once with the user-local patched copy (`LD_LIBRARY_PATH` only), captures the
-Wayland trace, Spectrum screenshot crop and metrics, then restores the
+Wayland trace, Spectacle screenshot crop and metrics, then restores the
 original scale. It refuses to run unless the patcher reports the installed
 library as a supported build and the user-local patched copy as `current`.
 
@@ -72,6 +72,69 @@ python3 run-before-after.py --scales 0.75,0.80,0.90,1.00 \
 It needs `kscreen-doctor`, `spectacle`, `g++`, `pkg-config`, the Qt6 dev
 packages, Pillow and numpy. The measured results are recorded in
 `docs/PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md`.
+
+### Validation and failure handling
+
+Every case is validated before it is counted as a pass; incomplete
+measurements are never accepted silently. A case fails when:
+
+- the Qt probe exits with a non-zero status, does not exit within
+  `--seconds + 15` s, or cannot be started;
+- the Wayland trace lacks `wp_fractional_scale_v1.preferred_scale`,
+  `wp_viewport.set_destination` or a `wl_buffer` creation event, or the
+  preferred scale does not match the requested output scale;
+- the reported buffer dimensions do not match the destination multiplied by
+  the expected scale within ±1 px rounding tolerance. For `patched` runs the
+  expected scale is the requested output scale; for `unpatched` runs it is
+  the documented Qt 6.12 clamp `max(scale, 1.0)` (so a 1x buffer at 0.75 is
+  expected before the patch, and a native 0.75 buffer there is flagged as an
+  unexpected change);
+- the probe log has no `QTPROBE_JSON` report, a malformed/truncated report
+  line, a non-object payload, a missing required field (`qt_version`,
+  `platform`, `window_logical`, `window_dpr`, `grab`), a non-Wayland platform,
+  an invalid logical window size (more than ±1 px from 640x480), or invalid
+  `window_dpr`/`grab` values;
+- Spectacle fails, times out, or does not create a non-empty screenshot;
+- the probe window cannot be found in the screenshot, more than one candidate
+  window matches the probe background (ambiguous), or the detected window's
+  physical size differs from `640x480 × scale` by more than ±2 px;
+- the sharpness analysis raises or returns incomplete, non-numeric or
+  non-finite metrics (for example when the crop is too small for the default
+  text region).
+
+Non-fatal inconsistencies are reported as warnings instead: a `window_dpr`
+that differs from the expected scale by more than 0.01, or a probe backing
+store (`grab`) whose size differs from the Wayland buffer by more than 1 px.
+Warnings are printed with a `warning:` prefix, recorded in the row, shown as
+`warn` in the table status column, and do not change the exit code; failures
+are printed with `FAIL:`, recorded in the row's `errors` list and in the
+top-level `failures` list, and force a non-zero exit code.
+
+The output scale is restored in a `finally` block after every run, including
+when a case fails, an exception is raised, or the run is interrupted by
+`SIGTERM`/`SIGHUP`/`SIGINT`. Restoration is verified by reading the scale back
+with `kscreen-doctor`; a failed or mismatched restore is itself reported as a
+failure.
+
+Logs, full-screen screenshots and crops stay in the temporary work directory
+whenever any case fails (and always with `--keep`); the path is printed at
+the end (`artifacts kept in ...`). On a fully successful run without
+`--keep`, the temporary directory is removed.
+
+Exit codes: `0` all cases passed (warnings allowed), `1` one or more cases
+failed or the run aborted with an internal error, `2` usage/precondition
+error (unsupported Qt library, stale patched copy, output selection failure,
+non-numeric / non-finite / non-positive scales, `--seconds` below 1, or a
+negative / non-finite `--shot-delay`), `130` interrupted by SIGINT
+(KeyboardInterrupt), `128+signal` terminated by SIGTERM/SIGHUP (143/129).
+Usage errors are reported before any display setting is touched. `--json-out`
+is written on failure too, with top-level `ok`, `failures`, `warnings` and
+`restored_scale` fields next to the per-row `errors`/`warnings` lists.
+
+The harness has automated regression tests in `tests/test_run_before_after.py`
+(mocked probe, screenshot capture, `kscreen-doctor` and patcher gate; synthetic
+Wayland traces, probe reports and screenshots; the host's Qt installation and
+display configuration are never touched).
 
 ## Sharpness analysis
 

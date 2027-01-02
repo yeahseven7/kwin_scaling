@@ -139,6 +139,24 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 `tests/test_analyze_sharpness.py` covers `tools/qtprobe/analyze-sharpness.py`
 with synthetic images.
 
+`tests/test_run_before_after.py` covers the runtime harness with mocks and
+synthetic fixtures (fake probe processes, Wayland traces, probe JSON reports,
+screenshots, and `kscreen-doctor`/patcher stubs; the host's Qt installation
+and display configuration are never touched). Covered cases: failed, timed-out
+and unstartable probe execution; missing Wayland protocol events;
+preferred-scale mismatch; invalid buffer dimensions (including rounding
+tolerance and the expected unpatched 1x clamp); missing, unreadable,
+ambiguous and wrongly sized probe windows; missing screenshots and invalid
+screenshot crops; sharpness analysis failures (including invalid or
+non-finite metric values); truncated, incomplete, non-object and non-Wayland
+JSON reports (including non-finite DPR values); warnings that do not fail a
+case; scale restoration after failed cases, exceptions, `KeyboardInterrupt`
+and signal exits; restore verification failure; artifact preservation on
+failure; and exit codes 0/1/2/130 (plus 128+signal for SIGTERM/SIGHUP).
+
+The suite has 138 tests (83 for the patcher and sharpness analyzer, 55 for the
+runtime harness) and runs on Python 3.11, 3.12 and 3.13 in CI.
+
 ## Verification (measured on the reference machine)
 
 Protocol traces (`WAYLAND_DEBUG=1`) at 0.75 before and after the patch:
@@ -181,6 +199,17 @@ validated against the pinned build (`sha256 9d773c87...1a67d`, build ID
 verified (`--rollback` then reinstall) before the run; the original 100% scale
 was restored afterwards.
 
+The hardened harness (see `tools/qtprobe/README.md`) reproduced this table
+exactly on repeat runs: all 8 cases passed with no warnings, exit code 0, and
+the output scale was restored and verified at 1.00. The hardened harness now
+rejects a case on probe failure/timeout, missing protocol
+events or JSON fields, buffer dimensions outside ±1 px of the expected scale
+(requested scale for patched runs, `max(scale, 1.0)` for unpatched runs),
+missing/ambiguous/invalidly sized probe windows, or screenshot/analysis
+failures; non-fatal anomalies are reported as warnings. Logs and screenshots
+are preserved when a case fails, and every scale change is restored and
+verified even on exceptions or interruption.
+
 Each cell is `unpatched -> patched`. "buffer" is the Wayland buffer created by
 the Qt probe; `window_dpr` is the devicePixelRatio Qt reports for the window
 (`QScreen` keeps DPR 1, fractional scale comes through
@@ -202,15 +231,91 @@ sub-100% scale, and 100% behaviour is byte-identical. This confirms the
 unchanged at 100%.** Kit: Qt Widgets probe; Qt Quick and KWrite were checked
 separately at 75% only (buffer sizes above).
 
+## Real-application validation (2027-01-02)
+
+Scope: check that the user-local patched library (`LD_LIBRARY_PATH` override
+only; the system library was not modified) behaves correctly outside the
+custom probe. Seven representative Qt applications were run on the same
+reference session (Fedora 45, Plasma/KWin 6.8.4, Qt 6.12.1, eDP-1 1920x1080,
+Intel iGPU) at 0.75, 0.80, 0.90 and 1.00, each once with the system library
+(unpatched) and once with the patched copy:
+
+| Application | Toolkit / rendering path | Exercised |
+|---|---|---|
+| KWrite | Qt Widgets, KTextEditor | welcome page, menus, toolbar icons, recent-documents list |
+| Kate | Qt Widgets, KTextEditor/KParts | welcome page, tab bar, toolbar, sidebar, bottom panel |
+| Dolphin | Qt Widgets, KIO/KItemViews | places sidebar, icon view with folder icons, toolbar, status bar |
+| KCalc | Qt Widgets | compact button grid, display, menus |
+| Okular | Qt Widgets, KParts shell | welcome page, toolbar icons, recent-documents area |
+| Konsole | Qt Widgets, terminal rendering | prompt text, block cursor, tab bar, toolbar |
+| System Settings | Qt Quick / Kirigami (scene graph) | Quick Settings page, sidebar icons, toggles, sliders, thumbnails |
+
+Method: each app was launched with `WAYLAND_DEBUG=1` (plus the user-local
+patched library via `LD_LIBRARY_PATH` for patched runs), waited for its window
+to appear, resized twice with `kdotool` (900x650 then 680x500 logical frame),
+and screenshotted with Spectacle after startup and after the final resize.
+For each of the 56 app/scale/mode runs the Wayland trace was checked for
+`preferred_scale`, `wp_viewport.set_destination` and matching `wl_buffer`
+sizes, and the KWin window frame geometry was compared with the client
+destination.
+
+Verified results (56/56 runs, 168 window states):
+
+- `preferred_scale` was present in every run and matched the output scale
+  (90/96/108/120).
+- In every unpatched run at 0.75/0.80/0.90 the main-window buffer stayed at
+  1x the logical destination (for example 672x466 buffer for a 672x466
+  destination at 0.75); at 1.00 both modes used 672x466.
+- In every patched run the buffer matched destination x scale within 1 px
+  rounding, at startup and after both resizes. At the forced 680x500 frame
+  (672x466 client destination): 0.75 -> 504x350, 0.80 -> 538x373,
+  0.90 -> 605x419, 1.00 -> 672x466. All seven apps, including Qt Quick
+  System Settings, showed the same behaviour.
+- Window geometry was preserved: destination dimensions stayed consistent
+  with the KWin frame (8 px width and 34-35 px height of decorations) at
+  every scale and after both resizes; no wrong scaling or clipping was
+  observed.
+- Visual inspection of side-by-side crops at 0.75 (all seven apps), 0.80
+  (KWrite, System Settings) and 0.90 (KWrite, System Settings) shows crisper
+  text and intact thin lines, icons and controls with unchanged layout.
+- 100% rendering: comparing the interior of the final resized window between
+  unpatched and patched runs, KWrite, Kate, KCalc, Okular and Konsole were
+  pixel-identical (0 differing pixels). Dolphin differed only in a sidebar
+  hover highlight (the mouse pointer landed on a different item because the
+  restored window position differed) and System Settings only in an 18-pixel
+  blinking text caret in the search field; no rendering differences were
+  found. Buffer sizes at 100% were identical in both modes.
+- One initial Kate batch produced empty `WAYLAND_DEBUG` logs; the trace
+  validation rejected those runs as incomplete, and a clean re-run produced
+  complete traces and passed all eight Kate cases.
+
+Not verified / requires manual validation:
+
+- Interactive surfaces: menus, context menus, tooltips, dialogs, popups,
+  drag-and-drop, file open/save flows and multi-window applications were not
+  exercised. Only the main window of each app was traced and screenshotted.
+- Maximize/minimize/fullscreen/restore and tiling were not tested; resizing
+  was done programmatically with `kdotool` at two fixed sizes.
+- Applications with custom OpenGL/video/canvas content (for example Gwenview
+  image viewing, Okular with a rendered PDF, System Settings subpages with
+  animated or WebEngine content) were not tested beyond their start pages.
+- Only one output (eDP-1), one compositor (KWin 6.8.4) and one Qt build
+  (6.12.1) were tested; multi-monitor, mixed-DPI, other connectors and other
+  compositors remain untested.
+- No performance or frame-time measurement was taken during app runs.
+
 ## Limitations and risks
 
 - Pinned to the exact library build; a `qt6-qtwayland` update makes the copy
   stale. The tool detects this (`--status` reports `stale`, install refuses)
   and must be rolled back and re-run after validating the new build.
-- Qt states it does not support fractional scales below 100%; only the
-  inspected applications (Qt Widgets, Qt Quick, Plasma System Settings, KWrite)
-  were checked for layout regressions at 0.75. Broader app testing is needed
-  before any system-wide recommendation.
+- Qt states it does not support fractional scales below 100%; seven
+  representative applications (six Qt Widgets apps and Qt Quick System
+  Settings) were checked at 0.75-1.00 for main-window layout, scaling and
+  regressions (see "Real-application validation" above), but interactive
+  surfaces (menus, dialogs, tooltips, popups, drag-and-drop) and applications
+  with custom OpenGL/video/canvas content remain unverified. Broader manual
+  testing is needed before any system-wide recommendation.
 - Only one output (eDP-1) and one compositor (KWin 6.8.4) were tested.
 - No performance regression measurement was taken; the change reduces the
   rendered pixel count (0.75^2 = 56% of the previous buffer area), so it should

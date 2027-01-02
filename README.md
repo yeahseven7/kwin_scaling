@@ -32,10 +32,10 @@ Start with measurement and source-level investigation of the actual Fedora KDE/K
 ## Current status
 
 - `docs/ROOT_CAUSE_REPORT.md` — measurements from the target machine and the root cause: Qt 6.12 clamps the fractional scale to >= 1.0, so KWin bilinearly shrinks the 1x buffer at 75%; GTK4 and the KWin side are correct.
-- `docs/PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md` — verified user-local prototype that removes the clamp (safety requirements, supported build, buffer sizes, scale sweep, limitations).
+- `docs/PROTOTYPE_QT_FRACTIONAL_SCALE_FIX.md` — verified user-local prototype that removes the clamp (safety requirements, supported build, buffer sizes, scale sweep, real-application validation at 75/80/90/100%, limitations).
 - `tools/patch-qt-wayland-fractional-scale.py` — validated helper that creates (or rolls back) the patched user-local library.
-- `tools/qtprobe/` — reproducible Qt measurement probe and `analyze-sharpness.py` image analysis.
-- `tests/` — unit tests for the patcher and the sharpness analyzer (synthetic ELF fixtures and images; no host libraries are touched).
+- `tools/qtprobe/` — reproducible Qt measurement probe, `analyze-sharpness.py` image analysis, and the hardened `run-before-after.py` runtime harness (validated measurements, failure handling, scale restoration, preserved diagnostics).
+- `tests/` — 138 unit tests for the patcher, the sharpness analyzer and the runtime harness (synthetic ELF fixtures, images, traces and mocks; no host libraries or display settings are touched). CI runs them on Python 3.11, 3.12 and 3.13.
 
 ## Non-goals
 
